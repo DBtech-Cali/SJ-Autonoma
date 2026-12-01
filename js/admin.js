@@ -14,6 +14,8 @@
   const ahora = new Date();
   let cal = { y: ahora.getFullYear(), m: ahora.getMonth() }, calDia = hoy(), diaVentas = null;
   let editId = null, anularId = null;
+  /* Identificador de la operación abierta (surtido, compra o baja): si hay que reintentar, se reutiliza y no se aplica dos veces */
+  let opKey = null;
   let rep = { y: ahora.getFullYear(), m: ahora.getMonth() }, repDatos = null, repCodigo = null;
 
   /* ---------- Datos derivados ---------- */
@@ -43,6 +45,16 @@
     r.ganancia = r.ventas - r.compras - r.pastoralCaja + r.caja;
     return r;
   }
+  /* Totales por día calculados siempre a partir de la lista de ventas (nunca pueden quedar inflados) */
+  function totalesPorDia(ventas) {
+    const dias = {};
+    Object.values(ventas || {}).forEach(v => {
+      if (!v || v.estado !== 'activa' || !v.fecha) return;
+      const d = dias[v.fecha] || (dias[v.fecha] = { ventas: 0, costo: 0, nVentas: 0 });
+      d.ventas += v.total || 0; d.costo += v.costo || 0; d.nVentas++;
+    });
+    return dias;
+  }
   const pastoralesActivos = () => Object.entries(pastoral).map(([id, g]) => Object.assign({ id }, g)).filter(g => g && g.fecha && g.estado !== 'anulado');
   /* Totales por día de compras y gastos pastorales (para el calendario) */
   function porDia(mesK) {
@@ -60,7 +72,7 @@
     tab = 'resumen'; calDia = hoy(); cal = { y: new Date().getFullYear(), m: new Date().getMonth() }; diaVentas = null;
     rep = { y: cal.y, m: cal.m }; repDatos = null; past = { y: cal.y, m: cal.m };
     unsub = [
-      DB.listen('resumen/dias', v => { S.resumen = v || {}; refrescar(); }, e => { console.error(e); toast('Sin permiso para leer los resúmenes.', 'error'); }),
+      DB.listen('ventas', v => { S.resumen = totalesPorDia(v); refrescar(); }, e => { console.error(e); toast('Sin permiso para leer las ventas.', 'error'); }),
       DB.listen('reposiciones', v => { repos = v || {}; refrescar(); }, e => { console.error(e); toast('Sin permiso para leer las compras.', 'error'); }),
       DB.listen('pastoral', v => { pastoral = v || {}; refrescar(); }, e => { console.error(e); toast('Sin permiso para leer los gastos pastorales.', 'error'); }),
       DB.listen('mermas', v => { mermas = v || {}; refrescar(); }, e => { console.error(e); }),
@@ -215,15 +227,10 @@
     try {
       const v = await DB.get('ventas/' + anularId);
       if (!v || v.estado !== 'activa') { toast('Esa venta ya estaba anulada.', 'warn'); Modal.cerrar(); cargarDia(); return; }
-      const upd = {};
-      upd['ventas/' + anularId + '/estado'] = 'anulada';
-      upd['ventas/' + anularId + '/anuladaTs'] = Date.now();
-      upd['ventas/' + anularId + '/motivo'] = motivo;
-      U.arr(v.items).forEach(i => { if (S.productos[i.id]) { upd['productos/' + i.id + '/stock'] = DB.inc(i.cantidad); if (i.sinCosto) upd['productos/' + i.id + '/sinCosto'] = DB.inc(i.sinCosto); } });
-      upd['resumen/dias/' + v.fecha + '/ventas'] = DB.inc(-v.total);
-      upd['resumen/dias/' + v.fecha + '/costo'] = DB.inc(-(v.costo || 0));
-      upd['resumen/dias/' + v.fecha + '/nVentas'] = DB.inc(-1);
-      await DB.update(upd);
+      const cambios = {};
+      U.arr(v.items).forEach(i => { if (S.productos[i.id]) { const c = cambios[i.id] || (cambios[i.id] = { stock: 0, sinCosto: 0 }); c.stock += i.cantidad; c.sinCosto += i.sinCosto || 0; } });
+      await DB.moverStock('a' + anularId, cambios);
+      await DB.update({ ['ventas/' + anularId + '/estado']: 'anulada', ['ventas/' + anularId + '/anuladaTs']: Date.now(), ['ventas/' + anularId + '/motivo']: motivo });
       Modal.cerrar(); toast('Venta anulada y stock devuelto.', 'ok'); cargarDia();
     } catch (e) { errMsg(e); }
   }
@@ -257,6 +264,7 @@
   }
   /* ---------- SURTIR TIENDA (bodega → tienda) ---------- */
   function modalSurtir() {
+    opKey = null;
     const lista = prods().filter(p => p.activo !== false);
     const filas = lista.map(p => { const sug = sugerido(p);
       return `<tr class="fila-surtir ${sug ? 'con-sug' : ''}" data-pid="${p.id}" data-n="${esc(String(p.nombre).toLowerCase())}">
@@ -281,13 +289,13 @@
       items.push({ id: tr.dataset.pid, nombre: p.nombre, cantidad: q });
     }
     if (!items.length) { err.textContent = 'Escriba la cantidad de al menos un producto.'; return; }
-    const upd = {}, key = DB.newKey('traslados');
-    upd['traslados/' + key] = { ts: Date.now(), fecha: hoy(), items };
-    items.forEach(i => { upd['productos/' + i.id + '/stock'] = DB.inc(i.cantidad); upd['productos/' + i.id + '/bodega'] = DB.inc(-i.cantidad); });
+    const key = opKey || (opKey = DB.newKey('traslados')), cambios = {};
+    items.forEach(i => { cambios[i.id] = { stock: i.cantidad, bodega: -i.cantidad }; });
     const n = items.reduce((a, i) => a + i.cantidad, 0);
-    try { await DB.update(upd); Modal.cerrar(); toast('Tienda surtida: ' + n + ' unidad' + (n === 1 ? '' : 'es') + ' de ' + items.length + ' producto' + (items.length === 1 ? '' : 's') + '.', 'ok'); } catch (e) { errMsg(e); }
+    try { await DB.moverStock('t' + key, cambios); await DB.update({ ['traslados/' + key]: { ts: Date.now(), fecha: hoy(), items } }); Modal.cerrar(); toast('Tienda surtida: ' + n + ' unidad' + (n === 1 ? '' : 'es') + ' de ' + items.length + ' producto' + (items.length === 1 ? '' : 's') + '.', 'ok'); } catch (e) { errMsg(e); }
   }
   function modalCompra() {
+    opKey = null;
     const filas = prods().map(p => `<tr class="fila-compra" data-pid="${p.id}" data-n="${esc(String(p.nombre).toLowerCase())}">
       <td>${esc(p.nombre)}<br><small class="gris">${esc(CATN[p.categoria] || '')}</small></td><td class="num">${p.stock || 0}</td><td class="num">${p.bodega || 0}</td>
       <td><input class="mini-in q" inputmode="numeric" placeholder="0"></td>
@@ -314,14 +322,16 @@
       }
     }
     if (!items.length) { err.textContent = 'Escriba la cantidad de al menos un producto.'; return; }
-    const total = items.reduce((a, i) => a + i.cantidad * i.costo, 0), ts = Date.now(), key = DB.newKey('reposiciones');
+    const total = items.reduce((a, i) => a + i.cantidad * i.costo, 0), ts = Date.now(), key = opKey || (opKey = DB.newKey('reposiciones'));
     const destino = ($('input[name="c-dest"]:checked') || {}).value === 'tienda' ? 'tienda' : 'bodega', campo = destino === 'tienda' ? 'stock' : 'bodega';
     const upd = {};
     upd['reposiciones/' + key] = { ts, fecha: hoy(), items, total, destino, deCaja: $('#c-caja').checked, nota: $('#c-nota').value.trim() };
-    items.forEach(i => { upd['productos/' + i.id + '/' + campo] = DB.inc(i.cantidad); upd['productos/' + i.id + '/costo'] = i.costo; });
-    try { await DB.update(upd); Modal.cerrar(); toast('Compra registrada: ' + money(total), 'ok'); } catch (e) { errMsg(e); }
+    const cambios = {};
+    items.forEach(i => { const c = cambios[i.id] || (cambios[i.id] = { [campo]: 0 }); c[campo] += i.cantidad; upd['productos/' + i.id + '/costo'] = i.costo; });
+    try { await DB.moverStock('c' + key, cambios); await DB.update(upd); Modal.cerrar(); toast('Compra registrada: ' + money(total), 'ok'); } catch (e) { errMsg(e); }
   }
   function modalMerma() {
+    opKey = null;
     Modal.abrir(`<h2>Merma o ajuste de inventario</h2>
       <p class="nota" style="margin-top:0">Use esto para productos vencidos, dañados, faltantes en un conteo, un sobrante encontrado, o productos entregados como obsequio. Las bajas y obsequios solo descuentan del inventario: no cambian la plata de la caja.</p>
       <div class="form"><label>Producto<select id="mm-prod">${prods().map(p => `<option value="${p.id}">${esc(p.nombre)} (tienda ${p.stock || 0} · bodega ${p.bodega || 0})</option>`).join('')}</select></label>
@@ -340,13 +350,11 @@
     if (!suma && q > hay) { err.textContent = 'La cantidad es mayor a lo que hay en la ' + lugar + ' (' + hay + ').'; return; }
     /* Las unidades del inventario inicial (heredado) salen primero y no tienen costo */
     const h = suma ? 0 : Math.min(q, Math.max(0, p.sinCosto || 0));
-    const obsequio = tipo === 'obsequio', valor = suma ? 0 : (q - h) * (p.costo || 0), perdida = obsequio ? 0 : valor, fecha = hoy(), key = DB.newKey('mermas');
+    const obsequio = tipo === 'obsequio', valor = suma ? 0 : (q - h) * (p.costo || 0), perdida = obsequio ? 0 : valor, fecha = hoy(), key = opKey || (opKey = DB.newKey('mermas'));
     const nota = $('#mm-nota').value.trim(), upd = {};
     upd['mermas/' + key] = Object.assign({ ts: Date.now(), fecha, id, nombre: p.nombre, cantidad: q, tipo, lugar, costoTotal: perdida, valor, nota }, h ? { sinCosto: h } : {});
-    upd['productos/' + id + '/' + campo] = DB.inc(suma ? q : -q);
-    if (h) upd['productos/' + id + '/sinCosto'] = DB.inc(-h);
-    if (perdida > 0) upd['resumen/dias/' + fecha + '/mermas'] = DB.inc(perdida);
-    try { await DB.update(upd); Modal.cerrar(); toast(suma ? 'Sobrante sumado al stock.' : obsequio ? 'Obsequio registrado.' : 'Baja registrada.', 'ok'); } catch (e) { errMsg(e); }
+    const cambios = { [id]: { [campo]: suma ? q : -q, sinCosto: -h } };
+    try { await DB.moverStock('m' + key, cambios); await DB.update(upd); Modal.cerrar(); toast(suma ? 'Sobrante sumado al stock.' : obsequio ? 'Obsequio registrado.' : 'Baja registrada.', 'ok'); } catch (e) { errMsg(e); }
   }
   /* Bajas de inventario registradas (para revisar y reclasificar como obsequio) */
   const TIPOS_MERMA = { vencido: 'Vencido', 'dañado': 'Dañado', faltante: 'Faltante en conteo', sobrante: 'Sobrante', obsequio: 'Obsequio' };
@@ -691,10 +699,9 @@
         <button class="btn btn-sec" data-accion="a:csvInv">⬇ Inventario (Excel/CSV)</button></div>
       <p class="nota">La copia JSON se puede volver a cargar desde la consola de Firebase (Realtime Database → ⋮ → Importar JSON).</p></div>
       <h3>Mantenimiento</h3><div class="panel"><div class="barra">
-        <button class="btn btn-sec" data-accion="a:recalcular">Recalcular resúmenes de ventas</button>
         ${!prods().length ? '<button class="btn btn-sec" data-accion="a:seed">Cargar productos iniciales</button>' : ''}
         ${DB.modo === 'demo' ? '<button class="btn btn-mal" data-accion="a:resetDemo">Borrar datos de la demostración</button>' : ''}</div>
-      <p class="nota">“Recalcular” reconstruye los totales de ventas por día a partir de las ventas guardadas. Úselo solo si ve números que no cuadran.</p>
+      <p class="nota">Los totales de ventas de cada día se calculan siempre a partir de la lista de ventas, y cada movimiento de inventario se aplica una sola vez aunque falle la conexión.</p>
       <p class="nota">Base de datos en uso: <b>${DB.modo === 'demo' ? 'MODO DEMOSTRACIÓN (solo este navegador)' : 'Firebase Realtime Database'}</b></p></div>`;
   }
   const csvCelda = v => { v = String(v == null ? '' : v); return /[;"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
@@ -715,20 +722,6 @@
     const todo = { productos: pr, trabajadores: tr, ventas: ve, reposiciones: re, mermas: me, cierres: ci, pastoral: pa, traslados: tl, ajustes: aj };
     U.descargar('copia-tienda-san-jose-' + hoy() + '.json', JSON.stringify(todo, null, 1), 'application/json');
   }
-  async function recalcular() {
-    if (!confirm('¿Reconstruir los totales a partir de las ventas guardadas?')) return;
-    try { await reconstruirResumen(); toast('Resúmenes recalculados.', 'ok'); } catch (e) { errMsg(e); }
-  }
-  async function reconstruirResumen() {
-    {
-      const [v, m] = await Promise.all([DB.get('ventas'), DB.get('mermas')]), dias = {};
-      const d = f => dias[f] || (dias[f] = { ventas: 0, costo: 0, nVentas: 0, mermas: 0 });
-      Object.values(v || {}).filter(x => x.estado === 'activa').forEach(x => { const r = d(x.fecha); r.ventas += x.total; r.costo += x.costo || 0; r.nVentas += 1; });
-      Object.values(m || {}).forEach(x => { if (x.costoTotal > 0 && x.tipo !== 'obsequio') d(x.fecha).mermas += x.costoTotal; });
-      await DB.update({ 'resumen/dias': Object.keys(dias).length ? dias : null });
-    }
-  }
-
   async function seed() {
     if (prods().length && !confirm('Ya hay productos. ¿Cargar la lista inicial de todas formas?')) return;
     const upd = {};
@@ -779,7 +772,6 @@
       case 'json': json().catch(errMsg); break;
       case 'csvVentas': csvVentas().catch(errMsg); break;
       case 'csvInv': csvInv(); break;
-      case 'recalcular': recalcular(); break;
       case 'seed': seed(); break;
       case 'resetDemo': if (confirm('¿Borrar todos los datos de la demostración?')) { DB.reiniciarDemo(); S.trabajadores = {}; toast('Datos borrados.'); render(); } break;
     }

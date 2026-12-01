@@ -45,6 +45,8 @@
       },
       update(mapa) { return database.ref().update(mapa); },
       newKey(path) { return database.ref(path).push().key; },
+      /* Transacción atómica sobre un nodo: fn recibe el valor actual y devuelve el nuevo (undefined = no cambiar) */
+      transaction(path, fn) { return database.ref(path).transaction(fn).then(r => r.committed); },
       inc(n) { return firebase.database.ServerValue.increment(n); },
       onConexion(cb) { database.ref('.info/connected').on('value', s => cb(!!s.val())); }
     };
@@ -113,14 +115,40 @@
         return Promise.resolve();
       },
       newKey() { return 'k' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); },
+      transaction(path, fn) {
+        const nuevo = fn(clon(leer(path)));
+        if (nuevo === undefined) return Promise.resolve(false);
+        escribir(path, nuevo); guardar(); notificar();
+        return Promise.resolve(true);
+      },
       inc(n) { return { __inc: n }; },
       onConexion(cb) { setTimeout(() => cb(true), 0); },
       reiniciarDemo() { raiz = {}; guardar(); notificar(); }
     };
   }
 
+  /* Mueve existencias de varios productos sin riesgo de aplicarlo dos veces.
+     Cada producto guarda la marca de los últimos movimientos aplicados (mov): si la conexión falla y la
+     operación se reintenta con la misma marca, ese producto no se vuelve a descontar.
+     cambios = { idProducto: { stock: -2, sinCosto: -1, ... } } */
+  async function moverStock(marca, cambios) {
+    const ts = Date.now();
+    await Promise.all(Object.entries(cambios).map(([id, c]) => DB.transaction('productos/' + id, p => {
+      if (p == null) return p;                       // aún sin datos locales: Firebase reintenta con el valor real
+      const mov = Object.assign({}, p.mov || {});
+      if (mov[marca]) return undefined;              // ya aplicado: no hacer nada
+      Object.entries(c).forEach(([campo, d]) => { if (d) p[campo] = (Number(p[campo]) || 0) + d; });
+      mov[marca] = ts;
+      const claves = Object.keys(mov).sort((a, b) => mov[b] - mov[a]);
+      claves.slice(40).forEach(k => { delete mov[k]; });   // se guardan solo los 40 más recientes
+      p.mov = mov;
+      return p;
+    })));
+  }
+
   const DB = window.DB = {
     modo: configurado ? 'firebase' : 'demo',
+    moverStock,
     async iniciar() {
       const impl = configurado ? await crearFirebase() : crearLocal();
       Object.assign(DB, impl);

@@ -181,21 +181,20 @@
     const t = total(), costo = ls.reduce((a, l) => a + l.costo * (l.cantidad - l.h), 0);
     const pago = flujo.pago == null ? t : flujo.pago;
     if (pago < t) { flujo.error = 'El valor con el que pagas no alcanza.'; pintarFlujo(); return; }
-    const fecha = U.fechaStr(), ts = Date.now(), key = DB.newKey('ventas');
+    /* La misma venta conserva su identificador si hay que reintentar: así nunca se registra ni descuenta dos veces */
+    if (!flujo.ventaKey) flujo.ventaKey = DB.newKey('ventas');
+    const fecha = U.fechaStr(), ts = Date.now(), key = flujo.ventaKey;
     const venta = {
       fecha, ts, codigo: flujo.codigo, nombre: flujo.trab.nombre, tipo: flujo.trab.tipo || 'trabajador',
       items: ls.map(l => Object.assign({ id: l.id, nombre: l.nombre, categoria: l.categoria, cantidad: l.cantidad, precio: l.precio, costo: l.costo }, l.h ? { sinCosto: l.h } : {})),
       total: t, costo, ganancia: t - costo, pago, cambio: pago - t, estado: 'activa'
     };
-    const upd = {};
-    upd['ventas/' + key] = venta;
-    ls.forEach(l => { upd['productos/' + l.id + '/stock'] = DB.inc(-l.cantidad); if (l.h) upd['productos/' + l.id + '/sinCosto'] = DB.inc(-l.h); });
-    upd['resumen/dias/' + fecha + '/ventas'] = DB.inc(t);
-    upd['resumen/dias/' + fecha + '/costo'] = DB.inc(costo);
-    upd['resumen/dias/' + fecha + '/nVentas'] = DB.inc(1);
+    const cambios = {};
+    ls.forEach(l => { cambios[l.id] = { stock: -l.cantidad, sinCosto: -(l.h || 0) }; });
     enviando = true; flujo.error = ''; pintarFlujo();
     try {
-      await DB.update(upd);
+      await DB.moverStock('v' + key, cambios);
+      await DB.update({ ['ventas/' + key]: venta });
       enviando = false;
       flujo.resumen = { nombre: flujo.trab.nombre, total: t, pago, cambio: pago - t, seg: CFG.segundosExito };
       flujo.paso = 'exito'; cart = {}; render(); pintarFlujo();
